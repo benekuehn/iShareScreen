@@ -490,10 +490,7 @@ fn exact(stream: &mut TcpStream, count: usize) -> Result<Vec<u8>> {
 pub fn negotiate(
     mut socket: TcpStream,
     key: &[u8],
-    width: u32,
-    height: u32,
-    scale: f64,
-    curtain: bool,
+    display: Option<&[u8]>,
     audio: bool,
 ) -> Result<Negotiated> {
     socket.write_all(&[0xc1])?;
@@ -526,8 +523,8 @@ pub fn negotiate(
     socket.set_read_timeout(Some(Duration::from_secs(15)))?;
     socket.write_all(&viewer_info())?;
     std::thread::sleep(Duration::from_millis(100));
-    if curtain {
-        socket.write_all(&virtual_display(width, height, scale)?)?;
+    if let Some(message) = display {
+        socket.write_all(message)?;
     }
     socket.write_all(&encodings())?;
     let mut cipher = None;

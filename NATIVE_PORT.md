@@ -17,6 +17,9 @@ session at runtime.
 The launcher uses this checkout's saved endpoint and login-keyring credential.
 `--host`, `--user`, `--port`, `--auth srp|nonsrp` and `--password-stdin`
 override the connection. Passwords never appear in arguments or settings.
+On a fresh checkout, supply both `--host` and `--user`. If there is no
+keyring entry, pipe the password to `--password-stdin`. The client checks
+the port pair and virtual display settings before entering the retry loop.
 `--no-audio` disables host audio/playback; `ISS_CLIP=0` disables pasteboard sync.
 The check options authenticate/negotiate and exit without opening a viewer.
 `--reconnect` opts into fresh sessions after errors with backoff capped at eight
@@ -27,7 +30,10 @@ seconds; closing a healthy window exits. Otherwise errors exit with a message.
 - Native RSA1/SRP authentication and verified server proofs, RFB/display/media
   negotiation, encrypted control and SRTP/SRTCP cryptography.
 - UDP reception before negotiation, with peer filtering. Early closed host
-  ports cannot permanently stop the receiver. Datagrams, pending picture groups
+  ports cannot permanently stop the receiver. Failed startup releases both
+  ports before retrying. Fatal receive errors wake the session and identify
+  the affected stream even when the packet queue is full.
+  Datagrams, pending picture groups
   and compressed decode jobs each have a 32 MiB byte limit plus count limits.
 - Sequence-ordered HEVC pictures, rollover, duplicates, 75 ms repair, at most
   three spaced NACK attempts, compact feedback, measured loss/jitter and SR
@@ -79,8 +85,14 @@ require a Python installation.
 Synthetic fixtures independently check RFB/media messages, encrypted pointers,
 SRTP rollover/repair, CBC recovery and authentication proofs. Transport tests
 cover reordering, missing-picture rejection, markerless startup parameter APs,
-byte-budget release and bounded compact NACKs. Cursor/pasteboard tests cover
-conversion, cache hits, fragmented records and oversized inputs. The offline
+byte-budget release and bounded compact NACKs. A later picture can reveal a
+lost final fragment across sequence rollover. The receiver requests repair
+but still requires the actual marker before delivering the picture. Repair
+spans up to 8,192 packets, with at most 256 NACK pairs per feedback packet.
+Loopback tests force a failed startup probe and immediately reuse both ports
+for repeated sessions. A separate test injects transient and fatal receive
+errors with no queue capacity. Cursor/pasteboard tests cover conversion,
+cache hits, fragmented records and oversized inputs. The offline
 audio test checks a synthetic 440 Hz signal's decoded amplitude and peak; it
 also passes AddressSanitizer/UBSan locally.
 

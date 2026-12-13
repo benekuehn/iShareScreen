@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::net::{SocketAddr, ToSocketAddrs, UdpSocket};
 use std::os::{fd::AsRawFd, unix::net::UnixDatagram};
 use std::sync::{
-    Arc, Mutex,
+    Arc, Mutex, OnceLock,
     atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
     mpsc::{self, Receiver, SyncSender},
 };
@@ -49,6 +49,7 @@ pub struct Sockets {
     pub packets: Receiver<Datagram>,
     pub stop: Arc<AtomicBool>,
     workers: Vec<thread::JoinHandle<()>>,
+    receiver_error: Arc<OnceLock<String>>,
     pub dropped: Arc<AtomicU64>,
     bytes: Arc<AtomicU64>,
     wake_rx: UnixDatagram,
@@ -65,84 +66,122 @@ impl Sockets {
         let video = UdpSocket::bind(("0.0.0.0", port.checked_add(1).ok_or("invalid video port")?))?;
         let control_dest = SocketAddr::new(ip, port);
         let video_dest = SocketAddr::new(ip, port + 1);
+        Self::start(video, control, video_dest, control_dest)
+    }
+
+    fn start(
+        video: UdpSocket,
+        control: UdpSocket,
+        video_dest: SocketAddr,
+        control_dest: SocketAddr,
+    ) -> Result<Self> {
         let (tx, packets) = mpsc::sync_channel(16384);
         let (wake_tx, wake_rx) = UnixDatagram::pair()?;
         wake_tx.set_nonblocking(true)?;
         wake_rx.set_nonblocking(true)?;
-        let wake_tx = Arc::new(wake_tx);
-        let stop = Arc::new(AtomicBool::new(false));
-        let dropped = Arc::new(AtomicU64::new(0));
-        let bytes = Arc::new(AtomicU64::new(0));
-        let mut workers = Vec::new();
-        for (is_video, socket, peer) in [
-            (true, video.try_clone()?, video_dest),
-            (false, control.try_clone()?, control_dest),
-        ] {
-            socket.set_read_timeout(Some(Duration::from_millis(100)))?;
-            let tx = tx.clone();
-            let stop = stop.clone();
-            let dropped = dropped.clone();
-            let bytes = bytes.clone();
-            let wake = wake_tx.clone();
-            workers.push(thread::spawn(move || {
-                let mut buffer = [0u8; 65536];
-                while !stop.load(Ordering::Relaxed) {
-                    match socket.recv_from(&mut buffer) {
-                        Ok((n, from)) => {
-                            if from != peer {
-                                continue;
-                            }
-                            if bytes
-                                .try_update(Ordering::Relaxed, Ordering::Relaxed, |v| {
-                                    v.checked_add(n as u64).filter(|v| *v <= 32 * 1024 * 1024)
-                                })
-                                .is_err()
-                            {
-                                dropped.fetch_add(1, Ordering::Relaxed);
-                                continue;
-                            }
-                            if tx
-                                .try_send(Datagram {
-                                    video: is_video,
-                                    bytes: buffer[..n].to_vec(),
-                                })
-                                .is_err()
-                            {
-                                bytes.fetch_sub(n as u64, Ordering::Relaxed);
-                                dropped.fetch_add(1, Ordering::Relaxed);
-                            }
-                            let _ = wake.send(&[0]);
-                        }
-                        Err(e)
-                            if matches!(
-                                e.kind(),
-                                std::io::ErrorKind::WouldBlock
-                                    | std::io::ErrorKind::TimedOut
-                                    | std::io::ErrorKind::Interrupted
-                                    | std::io::ErrorKind::ConnectionRefused
-                            ) => {}
-                        Err(_) => break,
-                    }
-                }
-            }));
-        }
-        // Open NAT/firewall paths before the host starts its initial burst.
-        control.send_to(&[0], control_dest)?;
-        video.send_to(&[0], video_dest)?;
-        Ok(Self {
+        // Own each worker immediately so any later setup error runs Drop
+        // and releases both ports before the next connection attempt.
+        let mut sockets = Self {
             video,
             control,
             video_dest,
             control_dest,
             packets,
-            stop,
-            workers,
-            dropped,
-            bytes,
+            stop: Arc::new(AtomicBool::new(false)),
+            workers: Vec::with_capacity(2),
+            receiver_error: Arc::new(OnceLock::new()),
+            dropped: Arc::new(AtomicU64::new(0)),
+            bytes: Arc::new(AtomicU64::new(0)),
             wake_rx,
-            wake_tx,
-        })
+            wake_tx: Arc::new(wake_tx),
+        };
+        for (is_video, socket, peer) in [
+            (true, sockets.video.try_clone()?, video_dest),
+            (false, sockets.control.try_clone()?, control_dest),
+        ] {
+            socket.set_read_timeout(Some(Duration::from_millis(100)))?;
+            sockets.spawn_receiver(is_video, peer, tx.clone(), move |buf| socket.recv_from(buf))?;
+        }
+        // Open NAT/firewall paths before the host starts its initial burst.
+        sockets.control.send_to(&[0], control_dest)?;
+        sockets.video.send_to(&[0], video_dest)?;
+        Ok(sockets)
     }
+
+    fn spawn_receiver(
+        &mut self,
+        is_video: bool,
+        peer: SocketAddr,
+        tx: SyncSender<Datagram>,
+        mut recv: impl FnMut(&mut [u8]) -> std::io::Result<(usize, SocketAddr)> + Send + 'static,
+    ) -> Result<()> {
+        let stop = self.stop.clone();
+        let dropped = self.dropped.clone();
+        let bytes = self.bytes.clone();
+        let wake = self.wake_tx.clone();
+        let failure = self.receiver_error.clone();
+        let worker = thread::Builder::new().spawn(move || {
+            let mut buffer = [0u8; 65536];
+            while !stop.load(Ordering::Relaxed) {
+                match recv(&mut buffer) {
+                    Ok((n, from)) => {
+                        if from != peer {
+                            continue;
+                        }
+                        if bytes
+                            .try_update(Ordering::Relaxed, Ordering::Relaxed, |v| {
+                                v.checked_add(n as u64).filter(|v| *v <= 32 * 1024 * 1024)
+                            })
+                            .is_err()
+                        {
+                            dropped.fetch_add(1, Ordering::Relaxed);
+                            continue;
+                        }
+                        if tx
+                            .try_send(Datagram {
+                                video: is_video,
+                                bytes: buffer[..n].to_vec(),
+                            })
+                            .is_err()
+                        {
+                            bytes.fetch_sub(n as u64, Ordering::Relaxed);
+                            dropped.fetch_add(1, Ordering::Relaxed);
+                        }
+                        let _ = wake.send(&[0]);
+                    }
+                    Err(e)
+                        if matches!(
+                            e.kind(),
+                            std::io::ErrorKind::WouldBlock
+                                | std::io::ErrorKind::TimedOut
+                                | std::io::ErrorKind::Interrupted
+                                | std::io::ErrorKind::ConnectionRefused
+                        ) => {}
+                    Err(error) => {
+                        let stream = if is_video { "video" } else { "control" };
+                        let _ = failure
+                            .set(format!("{stream} UDP receive from {peer} failed: {error}"));
+                        let _ = wake.send(&[0]);
+                        break;
+                    }
+                }
+            }
+        })?;
+        self.workers.push(worker);
+        Ok(())
+    }
+
+    fn drain_wakeups(&self) -> Result<()> {
+        let mut wake = [0u8; 256];
+        while self.wake_rx.recv(&mut wake).is_ok() {}
+        // Check after draining so an error arriving during the drain cannot
+        // lose its wakeup. A full media queue must never hide this failure.
+        if let Some(error) = self.receiver_error.get() {
+            return Err(error.clone().into());
+        }
+        Ok(())
+    }
+
     pub fn command_channel(&self) -> (CommandTx, Receiver<Command>) {
         let (tx, rx) = mpsc::sync_channel(512);
         (
@@ -226,6 +265,7 @@ fn access_unit(
         }),
     })
 }
+const MAX_PICTURE_PACKETS: usize = 8192;
 struct Group {
     born: Instant,
     packets: BTreeMap<i64, Vec<u8>>,
@@ -288,7 +328,7 @@ impl Source {
         if p.marker {
             group.marker = Some(seq);
         }
-        if group.bytes < 16 * 1024 * 1024 && group.packets.len() < 8192 {
+        if group.bytes < 16 * 1024 * 1024 && group.packets.len() < MAX_PICTURE_PACKETS {
             group.packets.entry(seq).or_insert_with(|| {
                 group.bytes += p.payload.len();
                 p.payload.clone()
@@ -301,7 +341,9 @@ impl Source {
         // Parameter-only APs in Apple's startup burst need not set M. They
         // are configuration, not a lost reference picture. Consume them now
         // so their timeout cannot invalidate a subsequently queued IDR.
-        if g.marker.is_none() {
+        let contiguous = self.marker.is_none_or(|m| first == m + 1)
+            && g.packets.last_key_value()?.0 - first + 1 == g.packets.len() as i64;
+        if contiguous && g.marker.is_none() {
             let packets: Vec<&[u8]> = g.packets.values().map(Vec::as_slice).collect();
             if let Ok(nalus) = hevc::reassemble(&packets, false) {
                 if !nalus.is_empty()
@@ -315,10 +357,7 @@ impl Source {
                 }
             }
         }
-        let valid = g
-            .marker
-            .is_some_and(|end| end - first + 1 == g.packets.len() as i64)
-            && self.marker.is_none_or(|m| first == m + 1);
+        let valid = contiguous && g.marker == Some(*g.packets.last_key_value()?.0);
         if valid {
             let packets: Vec<&[u8]> = g.packets.values().map(Vec::as_slice).collect();
             if let Ok(nalus) = hevc::reassemble(&packets, false) {
@@ -337,10 +376,10 @@ impl Source {
         None
     }
     fn missing(&mut self, now: Instant) -> Vec<u16> {
-        let Some(mut entry) = self.groups.first_entry() else {
+        let mut groups = self.groups.values_mut();
+        let Some(g) = groups.next() else {
             return Vec::new();
         };
-        let g = entry.get_mut();
         if g.nacks >= 3
             || g.last_nack
                 .is_some_and(|t| now.duration_since(t) < Duration::from_millis(20))
@@ -350,8 +389,16 @@ impl Source {
         let start = self
             .marker
             .map_or(*g.packets.first_key_value().unwrap().0, |m| m + 1);
-        let end = g.marker.unwrap_or(*g.packets.last_key_value().unwrap().0);
-        if end - start > 1024 {
+        // A later timestamp exposes a missing tail even if M itself was lost.
+        // Use the earliest received packet, not the group's first arrival.
+        // This is only evidence for feedback, never a synthetic marker.
+        let end = g.marker.unwrap_or_else(|| {
+            let last = *g.packets.last_key_value().unwrap().0;
+            groups.next().map_or(last, |next| {
+                last.max(*next.packets.first_key_value().unwrap().0 - 1)
+            })
+        });
+        if end - start >= MAX_PICTURE_PACKETS as i64 {
             return Vec::new();
         }
         let missing: Vec<u16> = (start..=end)
@@ -417,7 +464,9 @@ fn fir(sender: u32, target: u32, seq: u8) -> Vec<u8> {
 fn nack(sender: u32, target: u32, missing: &[u16]) -> Vec<u8> {
     let mut body = Vec::new();
     let mut i = 0;
-    while i < missing.len() {
+    // Cap the encoded feedback at 256 PID/bitmask pairs. Dense bursts
+    // still fit efficiently, while sparse losses cannot force fragmentation.
+    while i < missing.len() && body.len() < 256 * 4 {
         let pid = missing[i];
         let mut mask = 0u16;
         i += 1;
@@ -510,8 +559,7 @@ pub fn run(
         if wait_fds(n.link.socket.as_raw_fd(), sockets.wake_rx.as_raw_fd(), 0) {
             messages.extend(n.link.poll()?);
         }
-        let mut wake = [0u8; 256];
-        while sockets.wake_rx.recv(&mut wake).is_ok() {}
+        sockets.drain_wakeups()?;
         for message in messages.drain(..) {
             if let Some(reply) = extensions.consume(&message, &mut updates.lock().unwrap()) {
                 if clipboard {
@@ -732,6 +780,76 @@ pub fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn loopback() -> UdpSocket {
+        UdpSocket::bind(("127.0.0.1", 0)).unwrap()
+    }
+
+    #[test]
+    fn failed_second_probe_releases_both_ports_for_reconnect() {
+        let peer = loopback();
+        let dest = peer.local_addr().unwrap();
+        let video = loopback();
+        let control = loopback();
+        let video_addr = video.local_addr().unwrap();
+        let control_addr = control.local_addr().unwrap();
+        // Linux rejects UDP sends to port zero after both receivers started.
+        let invalid = SocketAddr::new(dest.ip(), 0);
+        let error = Sockets::start(video, control, invalid, dest).err().unwrap();
+        assert_eq!(
+            error.downcast_ref::<std::io::Error>().unwrap().kind(),
+            std::io::ErrorKind::InvalidInput
+        );
+        for _ in 0..3 {
+            let sockets = Sockets::start(
+                UdpSocket::bind(video_addr).unwrap(),
+                UdpSocket::bind(control_addr).unwrap(),
+                dest,
+                dest,
+            )
+            .unwrap();
+            for (addr, video) in [(video_addr, true), (control_addr, false)] {
+                peer.send_to(&[42], addr).unwrap();
+                let packet = sockets
+                    .packets
+                    .recv_timeout(Duration::from_secs(2))
+                    .unwrap();
+                assert_eq!(packet.video, video);
+                assert_eq!(packet.bytes, [42]);
+            }
+            sockets.drain_wakeups().unwrap();
+        }
+    }
+
+    #[test]
+    fn fatal_receive_error_wakes_session_even_with_full_queue() {
+        use std::io::ErrorKind;
+        let peer = loopback();
+        let dest = peer.local_addr().unwrap();
+        let mut sockets = Sockets::start(loopback(), loopback(), dest, dest).unwrap();
+        let (tx, _rx) = mpsc::sync_channel(0);
+        let mut errors = [
+            ErrorKind::Interrupted,
+            ErrorKind::TimedOut,
+            ErrorKind::WouldBlock,
+            ErrorKind::ConnectionRefused,
+            ErrorKind::PermissionDenied,
+        ]
+        .into_iter();
+        sockets
+            .spawn_receiver(false, dest, tx, move |_| Err(errors.next().unwrap().into()))
+            .unwrap();
+        sockets.wake_rx.set_nonblocking(false).unwrap();
+        sockets
+            .wake_rx
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        assert_eq!(sockets.wake_rx.recv(&mut [0]).unwrap(), 1);
+        sockets.wake_rx.set_nonblocking(true).unwrap();
+        let failure = sockets.drain_wakeups().unwrap_err().to_string();
+        assert!(failure.contains(&format!("control UDP receive from {dest}")));
+        assert!(failure.contains(&std::io::Error::from(ErrorKind::PermissionDenied).to_string()));
+    }
+
     fn packet(seq: u16, marker: bool, payload: &[u8]) -> srtp::Packet {
         srtp::Packet {
             header: vec![],
@@ -752,6 +870,62 @@ mod tests {
         assert_eq!(s.missing(t), vec![0]);
         s.observe(&packet(0, false, &[0x62, 1, 1, 43]), t);
         assert_eq!(s.next(t).unwrap().unwrap().1, vec![vec![2, 1, 42, 43, 44]]);
+    }
+    #[test]
+    fn next_picture_exposes_lost_marker_across_rollover() {
+        let t = Instant::now();
+        let mut s = Source::default();
+        s.observe(&packet(65535, false, &[0x62, 1, 0x81, 42]), t);
+        assert!(s.missing(t).is_empty());
+        let mut next = packet(2, true, &[2, 1, 45]);
+        next.timestamp += 1;
+        s.observe(&next, t);
+        next.sequence = 1;
+        next.marker = false;
+        s.observe(&next, t);
+        assert_eq!(s.missing(t), vec![0]);
+        assert!(s.next(t).is_none());
+        s.observe(&packet(0, true, &[0x62, 1, 0x41, 43]), t);
+        assert_eq!(s.next(t).unwrap().unwrap().1, vec![vec![2, 1, 42, 43]]);
+        assert_eq!(s.next(t).unwrap().unwrap().0, next.timestamp);
+        assert!(s.missing(t).is_empty());
+    }
+    #[test]
+    fn large_picture_repairs_sparse_loss_and_bounds_dense_loss() {
+        let t = Instant::now();
+        let mut s = Source::default();
+        for seq in 0..=2048 {
+            if seq != 1700 {
+                s.observe(&packet(seq, seq == 2048, &[2, 1, 42]), t);
+            }
+        }
+        assert_eq!(s.missing(t), vec![1700]);
+        s.observe(&packet(1700, false, &[2, 1, 42]), t);
+        assert_eq!(s.next(t).unwrap().unwrap().1.len(), 2049);
+        s.observe(&packet(8192, true, &[2, 1, 43]), t);
+        let missing = s.missing(t);
+        assert_eq!(missing.first(), Some(&2049));
+        assert_eq!(missing.last(), Some(&8191));
+        assert_eq!(nack(1, 2, &missing).len(), 12 + 256 * 4);
+        let sparse = (0..8192).step_by(17).collect::<Vec<u16>>();
+        assert_eq!(nack(1, 2, &sparse).len(), 12 + 256 * 4);
+    }
+    #[test]
+    fn markerless_parameters_do_not_skip_a_missing_picture() {
+        let t = Instant::now();
+        let mut s = Source::default();
+        s.observe(&packet(1, true, &[2, 1, 42]), t);
+        assert!(s.next(t).unwrap().is_ok());
+        let mut params = packet(3, false, &[0x60, 1, 0, 3, 0x40, 1, 0x80]);
+        params.timestamp += 2;
+        s.observe(&params, t);
+        assert!(s.next(t).is_none());
+        assert_eq!(s.missing(t), vec![2]);
+        let mut repaired = packet(2, true, &[2, 1, 43]);
+        repaired.timestamp += 1;
+        s.observe(&repaired, t);
+        assert_eq!(s.next(t).unwrap().unwrap().0, repaired.timestamp);
+        assert_eq!(s.next(t).unwrap().unwrap().0, params.timestamp);
     }
     #[test]
     fn nack_retries_are_bounded_and_large_gaps_are_compacted() {

@@ -74,7 +74,7 @@ fn run() -> Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.iter().any(|arg| arg == "--help" || arg == "-h") {
         println!(
-            "iss-native --last [--host HOST] [--user USER] [--port PORT] [--auth srp|nonsrp] [--password-stdin] [--background-fps 5] [--no-audio] [--reconnect] [--auto-quit-secs N]\n\nStandalone Linux VAAPI/EGL viewer. --auth-check and --negotiate-check\nperform a connection check and exit without opening a window."
+            "iss-native [--last] [--host HOST] [--user USER] [--port PORT] [--auth srp|nonsrp] [--password-stdin] [--background-fps 5] [--no-audio] [--reconnect] [--auto-quit-secs N]\n\nStandalone Linux VAAPI/EGL viewer. --auth-check and --negotiate-check\nperform a connection check and exit without opening a window."
         );
         return Ok(());
     }
@@ -114,7 +114,17 @@ fn run() -> Result<()> {
                 std::env::var_os("HOME").map(|home| std::path::PathBuf::from(home).join(".iss"))
             })
             .ok_or("no user state directory")?;
-        serde_json::from_slice::<Value>(&std::fs::read(base.join("last.json"))?)?
+        match std::fs::read(base.join("last.json")) {
+            Ok(bytes) => {
+                let saved: Value = serde_json::from_slice(&bytes)?;
+                if !saved.is_object() {
+                    return Err("saved settings must be a JSON object".into());
+                }
+                saved
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => serde_json::json!({}),
+            Err(error) => return Err(error.into()),
+        }
     } else {
         serde_json::json!({})
     };
@@ -133,6 +143,44 @@ fn run() -> Result<()> {
     if !matches!(mode, "srp" | "nonsrp") {
         return Err("--auth must be srp or nonsrp".into());
     }
+    if port == 0 || (!check && !negotiate && port == u16::MAX) {
+        return Err("port must be between 1 and 65534 for the control/video pair".into());
+    }
+    let background: u32 = settings["background-fps"]
+        .as_str()
+        .map(str::to_owned)
+        .or_else(|| std::env::var("ISS_BACKGROUND_FPS").ok())
+        .unwrap_or("5".into())
+        .parse()?;
+    if !(1..=60).contains(&background) {
+        return Err("background FPS must be between 1 and 60".into());
+    }
+    let auto_quit: f64 = settings["auto-quit-secs"].as_str().unwrap_or("0").parse()?;
+    if !auto_quit.is_finite() || auto_quit < 0.0 {
+        return Err("auto-quit seconds must be finite and nonnegative".into());
+    }
+    // A reconnect cannot repair invalid local settings. Check them once
+    // before consulting the keyring or opening either transport.
+    let curtain = settings["curtain"].as_bool().unwrap_or(true);
+    let display = if !check && curtain {
+        let scale = match settings["hidpi"].as_str().unwrap_or("2") {
+            "on" => 2.0,
+            "off" | "auto" => 1.0,
+            value => value.parse::<f64>()?,
+        };
+        let backing = settings["advertise"]
+            .as_str()
+            .filter(|value| *value != "auto")
+            .unwrap_or("3840x2160");
+        let (width, height) = backing
+            .split_once('x')
+            .ok_or("invalid saved display geometry")?;
+        let width = (width.parse::<u32>()? as f64 / scale).round() as u32;
+        let height = (height.parse::<u32>()? as f64 / scale).round() as u32;
+        Some(wire::virtual_display(width, height, scale)?)
+    } else {
+        None
+    };
     let password = if stdin {
         if io::stdin().is_terminal() {
             return Err(
@@ -149,19 +197,6 @@ fn run() -> Result<()> {
     if password.is_empty() {
         return Err("empty password; authentication was not attempted".into());
     }
-    let background: u32 = settings["background-fps"]
-        .as_str()
-        .map(str::to_owned)
-        .or_else(|| std::env::var("ISS_BACKGROUND_FPS").ok())
-        .unwrap_or("5".into())
-        .parse()?;
-    if !(1..=60).contains(&background) {
-        return Err("background FPS must be between 1 and 60".into());
-    }
-    let auto_quit: f64 = settings["auto-quit-secs"].as_str().unwrap_or("0").parse()?;
-    if !auto_quit.is_finite() || auto_quit < 0.0 {
-        return Err("auto-quit seconds must be finite and nonnegative".into());
-    }
     let mut retry_delay = 1;
     loop {
         let outcome = (|| -> Result<()> {
@@ -176,30 +211,8 @@ fn run() -> Result<()> {
             std::thread::sleep(Duration::from_millis(1400));
             let (stream, key) = auth::connect(host, port, user, &password, mode == "srp")?;
             if !check {
-                let scale = match settings["hidpi"].as_str().unwrap_or("2") {
-                    "on" => 2.0,
-                    "off" | "auto" => 1.0,
-                    value => value.parse::<f64>()?,
-                };
-                let backing = settings["advertise"]
-                    .as_str()
-                    .filter(|value| *value != "auto")
-                    .unwrap_or("3840x2160");
-                let (width, height) = backing
-                    .split_once('x')
-                    .ok_or("invalid saved display geometry")?;
-                let width = (width.parse::<u32>()? as f64 / scale).round() as u32;
-                let height = (height.parse::<u32>()? as f64 / scale).round() as u32;
                 let audio = !no_audio && !negotiate && settings["audio"].as_bool().unwrap_or(true);
-                let result = wire::negotiate(
-                    stream,
-                    &*key,
-                    width,
-                    height,
-                    scale,
-                    settings["curtain"].as_bool().unwrap_or(true),
-                    audio,
-                )?;
+                let result = wire::negotiate(stream, &*key, display.as_deref(), audio)?;
                 if negotiate {
                     println!(
                         "Native negotiation succeeded: {}x{} canvas (no Python process; no viewer opened)",
