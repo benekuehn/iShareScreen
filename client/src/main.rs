@@ -2,6 +2,7 @@
 use isharescreen_protocol::auth;
 #[cfg(target_os = "linux")]
 mod audio;
+mod display;
 #[cfg(target_os = "linux")]
 mod extensions;
 #[cfg(target_os = "linux")]
@@ -74,7 +75,7 @@ fn run() -> Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.iter().any(|arg| arg == "--help" || arg == "-h") {
         println!(
-            "iss-native [--last] [--host HOST] [--user USER] [--port PORT] [--auth srp|nonsrp] [--password-stdin] [--background-fps 5] [--no-audio] [--reconnect] [--auto-quit-secs N]\n\nStandalone Linux VAAPI/EGL viewer. --auth-check and --negotiate-check\nperform a connection check and exit without opening a window."
+            "iss-native [--last] [--host HOST] [--user USER] [--port PORT] [--auth srp|nonsrp] [--password-stdin] [--dynamic-resolution] [--host-throttle] [--background-fps 5] [--no-audio] [--reconnect] [--auto-quit-secs N]\n\nStandalone Linux VAAPI/EGL viewer. --auth-check and --negotiate-check\nperform a connection check and exit without opening a window.\n\nVirtual display options\n  --dynamic-resolution  Match the remote desktop to the window up to 4K.\n  --host-throttle       Request background refresh at --background-fps,\n                        1 Hz minimized and 60 Hz focused. The host may clamp it."
         );
         return Ok(());
     }
@@ -84,6 +85,8 @@ fn run() -> Result<()> {
     let mut stdin = false;
     let mut no_audio = false;
     let mut reconnect = false;
+    let mut dynamic = false;
+    let mut throttle = false;
     let mut overrides = std::collections::HashMap::new();
     let mut index = 0;
     while index < args.len() {
@@ -94,6 +97,8 @@ fn run() -> Result<()> {
             "--password-stdin" => stdin = true,
             "--no-audio" => no_audio = true,
             "--reconnect" => reconnect = true,
+            "--dynamic-resolution" => dynamic = true,
+            "--host-throttle" => throttle = true,
             "--host" | "--user" | "--port" | "--auth" | "--background-fps" | "--auto-quit-secs" => {
                 let key = args[index].trim_start_matches("--").to_owned();
                 index += 1;
@@ -162,7 +167,10 @@ fn run() -> Result<()> {
     // A reconnect cannot repair invalid local settings. Check them once
     // before consulting the keyring or opening either transport.
     let curtain = settings["curtain"].as_bool().unwrap_or(true);
-    let display = if !check && curtain {
+    if (dynamic || throttle) && !curtain {
+        return Err("dynamic resolution and host throttling require a virtual display".into());
+    }
+    let initial = if !check && curtain {
         let scale = match settings["hidpi"].as_str().unwrap_or("2") {
             "on" => 2.0,
             "off" | "auto" => 1.0,
@@ -177,10 +185,16 @@ fn run() -> Result<()> {
             .ok_or("invalid saved display geometry")?;
         let width = (width.parse::<u32>()? as f64 / scale).round() as u32;
         let height = (height.parse::<u32>()? as f64 / scale).round() as u32;
-        Some(wire::virtual_display(width, height, scale)?)
+        Some(display::Mode {
+            width,
+            height,
+            scale,
+            hz: 60,
+        })
     } else {
         None
     };
+    let display = initial.map(display::Mode::encode).transpose()?;
     let password = if stdin {
         if io::stdin().is_terminal() {
             return Err(
@@ -221,7 +235,21 @@ fn run() -> Result<()> {
                 } else {
                     #[cfg(target_os = "linux")]
                     {
-                        viewer::run(result, sockets.unwrap(), background, auto_quit, audio)?;
+                        let policy = initial.filter(|_| dynamic || throttle).map(|mode| {
+                            display::WindowPolicy::new(
+                                mode,
+                                dynamic,
+                                throttle.then_some(background),
+                            )
+                        });
+                        viewer::run(
+                            result,
+                            sockets.unwrap(),
+                            background,
+                            auto_quit,
+                            audio,
+                            policy,
+                        )?;
                     }
                     #[cfg(not(target_os = "linux"))]
                     return Err("standalone GPU presentation currently requires Linux/VAAPI".into());

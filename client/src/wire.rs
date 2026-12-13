@@ -39,7 +39,10 @@ fn u32_at(bytes: &mut [u8], offset: usize, value: u32) {
     bytes[offset..offset + 4].copy_from_slice(&value.to_be_bytes());
 }
 
-pub fn virtual_display(width: u32, height: u32, scale: f64) -> Result<Vec<u8>> {
+pub fn virtual_display(width: u32, height: u32, scale: f64, hz: u32) -> Result<Vec<u8>> {
+    if !(1..=60).contains(&hz) {
+        return Err("display refresh must be between 1 and 60 Hz".into());
+    }
     if width < 2
         || height < 2
         || !scale.is_finite()
@@ -86,7 +89,7 @@ pub fn virtual_display(width: u32, height: u32, scale: f64) -> Result<Vec<u8>> {
         {
             u32_at(&mut info, offset + n * 4, value);
         }
-        info[offset + 16..offset + 24].copy_from_slice(&60f64.to_be_bytes());
+        info[offset + 16..offset + 24].copy_from_slice(&(hz as f64).to_be_bytes());
     }
     let mut out = vec![0x1d, 0];
     out.extend_from_slice(&(8 + size).to_be_bytes());
@@ -290,6 +293,16 @@ fn media_config(audio: &[u8], video: &[u8], keys: &MediaKeys) -> Result<Vec<u8>>
     Ok(out)
 }
 
+// Keep the negotiated offers, SSRCs and key material. The outer session
+// identifier is fresh for each offer. The reference client verifies BE
+// flags on the wire (including the separate cursor overlay bit).
+#[cfg(target_os = "linux")]
+pub fn refresh_offer(configuration: &mut [u8], hz: u32) -> Result<()> {
+    u32_at(configuration, 6, if hz > 30 { 5 } else { 4 });
+    configuration[0x14..0x24].copy_from_slice(&uuid()?.1);
+    Ok(())
+}
+
 fn read_varint(data: &[u8], pos: &mut usize) -> Result<u64> {
     let mut value = 0u64;
     for shift in (0..70).step_by(7) {
@@ -475,6 +488,7 @@ impl Link {
 pub struct Negotiated {
     pub link: Link,
     pub keys: MediaKeys,
+    pub configuration: Zeroizing<Vec<u8>>,
     pub video_ssrc: u32,
     pub audio_ssrc: u32,
     pub width: u32,
@@ -592,6 +606,7 @@ pub fn negotiate(
                 return Ok(Negotiated {
                     link,
                     keys,
+                    configuration,
                     video_ssrc,
                     audio_ssrc,
                     width,
@@ -635,7 +650,7 @@ mod tests {
             unhex(&fixture["pointer"])
         );
         assert_eq!(
-            virtual_display(1920, 1080, 2.).unwrap(),
+            virtual_display(1920, 1080, 2., 60).unwrap(),
             unhex(&fixture["virtual_display"])
         );
         assert_eq!(
@@ -660,8 +675,8 @@ mod tests {
             .is_err()
         );
         assert!(fields(&[0x13]).is_err());
-        assert!(virtual_display(3840, 2160, 2.).is_err());
-        assert!(virtual_display(1920, 1080, f64::NAN).is_err());
+        assert!(virtual_display(3840, 2160, 2., 60).is_err());
+        assert!(virtual_display(1920, 1080, f64::NAN, 60).is_err());
         for size in 0..128 {
             assert_eq!(answer_dims(&vec![0; size]), None);
         }
@@ -696,5 +711,135 @@ mod tests {
             }
         }
         assert_eq!(messages, vec![b"synthetic record".to_vec()]);
+    }
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn encrypted_resize_and_rate_transitions_keep_the_session() {
+        use crate::{
+            display::Mode,
+            transport::{self, Command, Sockets},
+        };
+        use std::{
+            net::{TcpListener, UdpSocket},
+            sync::{
+                Arc, Mutex,
+                atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
+                mpsc,
+            },
+        };
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (server, _) = listener.accept().unwrap();
+        server
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+        let link = |socket| Link {
+            socket,
+            cipher: Cipher::new(&[7; 36], &[9; 16]).unwrap(),
+            buffer: Vec::new(),
+        };
+        let mut host = link(server);
+        let udp = || UdpSocket::bind("127.0.0.1:0").unwrap();
+        let peer = udp();
+        let addr = peer.local_addr().unwrap();
+        let sockets = Sockets::start(udp(), udp(), addr, addr).unwrap();
+        let video_addr = sockets.video.local_addr().unwrap();
+        let stop = sockets.stop.clone();
+        let (tx, rx) = sockets.command_channel();
+        let keys = MediaKeys::new().unwrap();
+        let original = media_config(b"audio", b"video", &keys).unwrap();
+        let video_key = keys.video_receive.clone();
+        let (aus, units) = mpsc::sync_channel(4);
+        let negotiated = Negotiated {
+            link: link(client),
+            keys,
+            configuration: Zeroizing::new(original.clone()),
+            video_ssrc: 1,
+            audio_ssrc: 2,
+            width: 3840,
+            height: 2160,
+            pending: Vec::new(),
+        };
+        let epoch = Arc::new(AtomicU64::new(0));
+        let generation = epoch.clone();
+        let worker = std::thread::spawn(move || {
+            transport::run(
+                negotiated,
+                sockets,
+                rx,
+                aus,
+                generation,
+                Arc::new(AtomicBool::new(false)),
+                Arc::new(AtomicU32::new(0)),
+                None,
+                Arc::new(Mutex::new(crate::extensions::Updates::default())),
+            )
+            .map_err(|e| e.to_string())
+        });
+        let mut records = std::collections::VecDeque::<Vec<u8>>::new();
+        let mut receive = |host: &mut Link| {
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while Instant::now() < deadline {
+                while let Some(record) = records.pop_front() {
+                    if matches!(record[0], 0x1c | 0x1d) {
+                        return record;
+                    }
+                }
+                records.extend(host.poll().unwrap());
+            }
+            panic!("display transaction timed out");
+        };
+        let mut last_id = original[20..36].to_vec();
+        for (index, hz) in [5, 60].into_iter().enumerate() {
+            tx.send(Command::Display(Mode {
+                width: 1600,
+                height: 900,
+                scale: 2.,
+                hz,
+            }))
+            .unwrap();
+            let request = receive(&mut host);
+            assert_eq!(request[0], 0x1d);
+            for mode in request[12 + 0x9c..].chunks_exact(28) {
+                assert_eq!(&mode[16..24], &(hz as f64).to_be_bytes());
+            }
+            assert_eq!(&request[12 + 0x9c..12 + 0x9c + 4], &3200u32.to_be_bytes());
+            // The host chooses a smaller size. The second acknowledgement
+            // keeps that size and only changes the requested rate.
+            let mut layout = vec![0, 0, 0, 1];
+            layout.extend([0; 8]);
+            layout.extend(1105u32.to_be_bytes());
+            for value in [10u16, 5, 1280, 720, 2560, 1440] {
+                layout.extend(value.to_be_bytes());
+            }
+            host.send(&layout).unwrap();
+            let offer = receive(&mut host);
+            assert_eq!(offer[0], 0x1c);
+            assert_eq!(&offer[6..10], &[0, 0, 0, if hz == 60 { 5 } else { 4 }]);
+            assert_ne!(last_id, &offer[20..36]);
+            last_id.copy_from_slice(&offer[20..36]);
+            assert_eq!(&offer[36..], &original[36..]);
+
+            // A new sender starts at sequence zero with fresh parameters
+            // and an IDR. Verify the encrypted media path into the decode queue.
+            let source = 100 + index as u32;
+            let mut media = isharescreen_protocol::srtp::Sender::new(&*video_key, source).unwrap();
+            let ap = [
+                0x60, 1, 0, 3, 0x40, 1, 1, 0, 3, 0x42, 1, 2, 0, 3, 0x44, 1, 3, 0, 3, 0x26, 1, 4,
+            ];
+            peer.send_to(&media.protect(&ap, 96, true).unwrap(), video_addr)
+                .unwrap();
+            let params = units.recv_timeout(Duration::from_secs(2)).unwrap();
+            assert_eq!(params.nalus.len(), 3);
+            let picture = units.recv_timeout(Duration::from_secs(2)).unwrap();
+            assert_eq!(picture.source, source);
+            assert_eq!(picture.epoch, index as u64 + 1);
+            assert_eq!(picture.nalus.last().unwrap(), &[0x26, 1, 4]);
+        }
+        stop.store(true, Ordering::Relaxed);
+        let _ = tx.send(Command::Wire(fbu(false)));
+        worker.join().unwrap().unwrap();
+        assert_eq!(epoch.load(Ordering::Relaxed), 2);
     }
 }

@@ -8,7 +8,7 @@ session at runtime.
 
 ```sh
 ./launch-native.sh
-./launch-native.sh --background-fps 5 --reconnect
+./launch-native.sh --dynamic-resolution --host-throttle --background-fps 5 --reconnect
 ./launch-native.sh --auto-quit-secs 20
 ./launch-native.sh --auth-check
 ./launch-native.sh --negotiate-check
@@ -51,16 +51,37 @@ seconds; closing a healthy window exits. Otherwise errors exit with a message.
 - Native FDK AAC-ELD-SBR decoding and PortAudio playback on a separate worker.
   Playback opens after decoded audio arrives; the audio queue is bounded.
 - New source/parameter sets require an intra picture. Decoded geometry recreates
-  the GPU canvas and updates pointer mapping. The remote canvas stays fixed
-  (4K by default); resizing the local window scales that canvas.
+  the GPU canvas and updates pointer mapping.
 
-Background presentation/output synchronization is capped at 5 Hz, configurable
-with `--background-fps` or `ISS_BACKGROUND_FPS`. Focus restores the full-speed
-path immediately. Minimizing stops drawing, releases composition surfaces and
-samples decoder output at 1 Hz. The connection stays open. Compressed references
-still need decoding: this does not change the Mac's capture rate. Moving remote
-content can still consume network/decode resources; static content naturally
-produces fewer host updates.
+## Virtual display and background activity
+
+The default session keeps a fixed remote canvas (4K by default) and fits it to
+the window. Two independent options change the Mac's virtual display. Both
+require a curtain session.
+
+- `--dynamic-resolution` requests the logical window size at the configured
+  HiDPI scale after 300 ms of stable geometry. The viewer preserves aspect
+  ratio within a 3840×2160 backing limit, ignores tiny or minimized windows,
+  and spaces requests by at least 750 ms. A smaller host reply stays
+  letterboxed without causing a resize loop.
+- `--host-throttle` requests the background rate (5 Hz by default, configurable
+  with `--background-fps` or `ISS_BACKGROUND_FPS`) when unfocused and 1 Hz
+  when minimized. Focus immediately requests 60 Hz. The media offer also
+  clears the 60 fps capability for requests at or below 30 Hz.
+
+The viewer sends the display descriptor over the existing encrypted connection.
+After the Mac reports its layout, the viewer re-arms cursor updates and sends
+a fresh media offer using the negotiated keys. A request without a layout
+reply gets one fallback offer after a second. Decoder output determines the
+actual canvas size. The viewer keeps the local presentation cap even if the
+host ignores or rounds a refresh request. Minimizing stops drawing, releases
+composition surfaces and samples decoder output at 1 Hz.
+
+To check host behavior, keep motion running on the Mac through several
+five-second intervals in each window state. Compare `requested_hz` with
+`received_fps` (assembled pictures per second), `decoded_fps` and
+`displayed_fps`. A lower display rate alone does not establish a lower
+capture rate. Static content naturally sends fewer pictures.
 
 ## Build and verification
 
@@ -106,12 +127,17 @@ logged separately from submissions; occluded windows can display zero.
 The final background smoke test confirmed 4.5 physically displayed frames/s in
 two five-second intervals, with no discarded presentations, while decoding
 54–56 frames/s. Process CPU use was 11.6% of one core during those intervals,
-including the active session/audio work. Source-rate throttling is still needed
-to avoid that reference-decoding cost when moving content is in the background.
+including the active session/audio work. This measurement predates the new
+host refresh requests.
+
+An encrypted loopback test exercises the display exchange, a smaller host
+reply, background and foreground offers, and incoming SRTP parameter sets
+and intra pictures on replacement sources. It uses synthetic payloads and
+stops at the decode queue. Actual Mac refresh rates and GPU transitions
+still need live verification.
 
 Remaining acceptance work includes sustained physically displayed 4K60,
 adverse-network recovery, repeated host display/session switches, reconnect
-soaks and subjective input/clipboard/audio checks. Host capture-rate control and
-dynamic remote-resolution requests remain unimplemented. The reference viewer
-is still available for comparison:
+soaks and subjective input/clipboard/audio checks. The reference viewer
+is still available for comparison with
 `./launch-performance.sh connect --last --preset native-4k`.

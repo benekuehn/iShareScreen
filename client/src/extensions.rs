@@ -13,10 +13,10 @@ pub struct Cursor {
 pub struct Updates {
     pub cursor: Option<Option<Cursor>>,
     pub clipboard: Option<String>,
-    pub canvas: Option<(u32, u32)>,
 }
 #[derive(Default)]
 pub struct Extensions {
+    pub layout: Option<crate::display::Layout>,
     cache: BTreeMap<u32, Cursor>,
     clipboard: Vec<u8>,
     expected: usize,
@@ -188,10 +188,13 @@ impl Extensions {
                 p += 2;
                 let data = message.get(p..p.checked_add(size)?)?;
                 if kind == 1105 && size >= 10 {
-                    let w = u16be(data, 6)? as u32;
-                    let h = u16be(data, 8)? as u32;
-                    if w > 0 && h > 0 && w <= 16384 && h <= 16384 {
-                        updates.canvas = Some((w, h));
+                    let logical = (u16be(data, 2)? as u32, u16be(data, 4)? as u32);
+                    let backing = (u16be(data, 6)? as u32, u16be(data, 8)? as u32);
+                    if [logical.0, logical.1, backing.0, backing.1]
+                        .into_iter()
+                        .all(|n| (1..=16384).contains(&n))
+                    {
+                        self.layout = Some(crate::display::Layout { logical, backing });
                     }
                 }
                 p += size;

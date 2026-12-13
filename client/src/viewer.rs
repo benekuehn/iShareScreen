@@ -93,7 +93,7 @@ fn decode(shared: Arc<Shared>, aus: mpsc::Receiver<AccessUnit>) -> std::result::
     let mut source = None;
     let mut parameters: HashMap<u32, Vec<Vec<u8>>> = HashMap::new();
     let mut installed = Vec::new();
-    let mut retired = std::collections::HashSet::new();
+    let mut retired = std::collections::VecDeque::new();
     let mut generation = 0;
     let mut epoch = 0;
     let mut waiting = true;
@@ -139,7 +139,10 @@ fn decode(shared: Arc<Shared>, aus: mpsc::Receiver<AccessUnit>) -> std::result::
         if source != Some(au.source) || parameters.get(&au.source).is_some_and(|p| *p != installed)
         {
             if !idr {
-                if source.is_none() || source == Some(au.source) {
+                if source.is_none()
+                    || source == Some(au.source)
+                    || shared.active.load(Ordering::Relaxed) == 0
+                {
                     shared.recover.store(true, Ordering::Relaxed);
                 }
                 continue;
@@ -161,15 +164,23 @@ fn decode(shared: Arc<Shared>, aus: mpsc::Receiver<AccessUnit>) -> std::result::
                 continue;
             }
             generation += 1;
-            shared.active.store(au.source, Ordering::Relaxed);
             decoder = Some(gpu::Decoder::new(&annex(params), generation)?);
             if let Some(old) = source {
                 if old != au.source {
-                    retired.insert(old);
+                    // Bound stale-source suppression across repeated resizes.
+                    if retired.len() == 32 {
+                        retired.pop_front();
+                    }
+                    retired.push_back(old);
                 }
             }
             source = Some(au.source);
             installed = params.clone();
+        }
+        // A rate change can restart the encoder on the same SSRC and
+        // parameter sets, so decoder creation alone cannot restore routing.
+        if idr && epoch == shared.epoch.load(Ordering::Relaxed) {
+            shared.active.store(au.source, Ordering::Relaxed);
         }
         let d = decoder.as_mut().unwrap();
         let bytes = annex(&au.nalus);
@@ -265,7 +276,7 @@ fn render(
             }
             let frame = view.frame.take();
             let redraw = size != (geometry[0], geometry[1]);
-            if frame.is_none() && !redraw {
+            if frame.is_none() && (!redraw || renderer.is_none()) {
                 drop(
                     shared
                         .changed
@@ -346,6 +357,7 @@ pub fn run(
     background: u32,
     auto_quit: f64,
     audio: bool,
+    mut policy: Option<crate::display::WindowPolicy>,
 ) -> Result<()> {
     let activity = Activity::new(background).ok_or("background FPS must be between 1 and 60")?;
     unsafe { av_log_set_level(8) }; // FFmpeg diagnostics are summarized by the decode worker.
@@ -474,6 +486,12 @@ pub fn run(
             let mut geometry = [0i32; 6];
             if unsafe { iss_window_state(window, geometry.as_mut_ptr()) } != 0 {
                 break;
+            }
+            if let Some(mode) = policy
+                .as_mut()
+                .and_then(|p| p.update(geometry, Instant::now()))
+            {
+                send(&tx, Command::Display(mode))?;
             }
             let canvas = shared.view.lock().unwrap().canvas;
             {

@@ -69,7 +69,7 @@ impl Sockets {
         Self::start(video, control, video_dest, control_dest)
     }
 
-    fn start(
+    pub(super) fn start(
         video: UdpSocket,
         control: UdpSocket,
         video_dest: SocketAddr,
@@ -202,6 +202,7 @@ impl Drop for Sockets {
     }
 }
 pub enum Command {
+    Display(crate::display::Mode),
     Wire(Vec<u8>),
     Pointer(u8, u16, u16),
     Clipboard(String),
@@ -529,11 +530,13 @@ pub fn run(
     let mut dropped = 0;
     let mut profile = Instant::now();
     let mut assembled = 0u64;
+    let mut pictures = 0u64;
     let mut expired = 0u64;
     let mut keyframes = 0u64;
     let mut messages = std::mem::take(&mut n.pending);
     let au_bytes = Arc::new(AtomicU64::new(0));
     let mut extensions = crate::extensions::Extensions::default();
+    let mut display = crate::display::Session::new((n.width, n.height));
     let clipboard = std::env::var("ISS_CLIP").as_deref() != Ok("0");
     if clipboard {
         n.link.send(&[0x15, 0, 0, 1, 0, 0, 0, 0])?;
@@ -543,6 +546,14 @@ pub fn run(
         let now = Instant::now();
         for command in commands.try_iter() {
             match command {
+                Command::Display(mode) => {
+                    n.link.send(&mode.encode()?)?;
+                    display.requested(mode, now);
+                    eprintln!(
+                        "native display request: {}x{} @{}x {} Hz",
+                        mode.width, mode.height, mode.scale, mode.hz
+                    );
+                }
                 Command::Wire(bytes) => n.link.send(&bytes)?,
                 Command::Pointer(button, x, y) => n.link.pointer(button, x, y)?,
                 Command::Clipboard(text) => {
@@ -566,6 +577,33 @@ pub fn run(
                     n.link.send(&reply)?;
                 }
             }
+        }
+        let layout = extensions.layout.take();
+        if let Some(layout) = layout {
+            eprintln!(
+                "native display confirmed: {}x{} logical, {}x{} backing",
+                layout.logical.0, layout.logical.1, layout.backing.0, layout.backing.1
+            );
+        }
+        let reoffer = display.reoffer(layout, now);
+        if layout.is_some() || reoffer {
+            // Re-arm the cursor after display/session switches, even when
+            // the dimensions stayed the same.
+            n.link.send(&crate::wire::fbu(true))?;
+        }
+        if reoffer {
+            crate::wire::refresh_offer(&mut n.configuration, display.hz)?;
+            n.link.send(&n.configuration)?;
+            // Keep SRTP rollover counters, but never combine old partial
+            // pictures with the restarted encoder's parameter/IDR burst.
+            for source in sources.values_mut() {
+                source.groups.clear();
+                source.marker = None;
+            }
+            epoch.fetch_add(1, Ordering::Relaxed);
+            active.store(0, Ordering::Relaxed);
+            recover.store(true, Ordering::Relaxed);
+            eprintln!("native media re-offer: requested {} Hz", display.hz);
         }
         for _ in 0..4096 {
             let Ok(packet) = sockets.packets.try_recv() else {
@@ -661,6 +699,9 @@ pub fn run(
                 match result {
                     Ok((timestamp, nalus)) => {
                         assembled += 1;
+                        if nalus.iter().any(|n| (n[0] >> 1) & 63 < 32) {
+                            pictures += 1;
+                        }
                         if nalus
                             .iter()
                             .any(|n| (16..=21).contains(&((n[0] >> 1) & 63)))
@@ -753,7 +794,9 @@ pub fn run(
         }
         if profile.elapsed() >= Duration::from_secs(5) {
             eprintln!(
-                "native transport: sources={} assembled={} keyframes={} expired={} udp_dropped={} queued_bytes={}",
+                "native transport: requested_hz={} received_fps={:.1} sources={} assembled={} keyframes={} expired={} udp_dropped={} queued_bytes={}",
+                display.hz,
+                pictures as f64 / profile.elapsed().as_secs_f64(),
                 sources.len(),
                 assembled,
                 keyframes,
@@ -761,6 +804,7 @@ pub fn run(
                 dropped,
                 au_bytes.load(Ordering::Relaxed)
             );
+            pictures = 0;
             profile = Instant::now();
         }
         // Socket readiness and input wake this wait immediately; quiet sessions
